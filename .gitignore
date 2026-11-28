@@ -1,0 +1,15 @@
+# Local Claude Code config
+.claude/
+
+# Personal data: photo paths, metadata dumps, and tagging logs
+tag-photos-log.jsonl
+metadata.txt
+*.log
+
+# IDE and editor folders
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.pyc

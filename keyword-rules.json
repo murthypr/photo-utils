@@ -1,0 +1,20 @@
+{
+  "_about": "Keyword decisions from the AI Photo Tags sheet. tag-photos.py applies them to every new photo and, with --cleanup, to photos tagged earlier. merge: left keyword becomes the right one. delete: keywords dropped outright. Edit freely; keep it valid JSON (quotes, commas).",
+  "merge": {
+    "daylight": "daytime",
+    "sea": "ocean",
+    "children": "child",
+    "lawn": "grass",
+    "shrub": "bush",
+    "fall": "autumn",
+    "overcast": "cloudy",
+    "wicker chairs": "wicker chair",
+    "pathway": "path",
+    "sand dunes": "sand dune",
+    "trees": "tree",
+    "mountains": "mountain",
+    "street": "road",
+    "curtains": "curtain"
+  },
+  "delete": []
+}
