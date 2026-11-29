@@ -13,3 +13,11 @@ metadata.txt
 # Python
 __pycache__/
 *.pyc
+
+# Undo logs and photo backups made by the scripts (personal data, and
+# date-backups/ holds full copies of photos)
+undo-logs/
+date-backups/
+
+# Old copies kept by hand (git keeps the history now)
+*-v1.sh
