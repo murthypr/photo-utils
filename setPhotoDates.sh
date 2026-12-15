@@ -1,18 +1,27 @@
 #!/usr/bin/env bash
 #
-# setPhotoDates.sh - correct the "date taken" of all photos in one folder,
+# setPhotoDates.sh - correct the "date taken" of photos in one folder,
 # for example when the camera's clock was wrong.
 #
-# All photos are moved by the same number of days, so that the EARLIEST
-# photo lands on the date you give. The time of day is not changed, so the
-# photos stay in the order they were taken.
+# The photos are all moved by the same amount, so that the EARLIEST photo
+# lands on the date (and, if you give one, the time) you give. Every photo
+# moves by exactly the same amount, so they stay in the order they were taken.
 #   Example: photos dated 2003/01/20, new date 2007-03-20
-#            -> every photo moves forward 1520 days to 2007/03/20.
+#            -> every photo moves forward 1520 days to 2007/03/20;
+#               the time of day is not changed.
+#   Example: earliest photo 2003/01/01 00:01:19, new date "2007-02-06 04:32:19"
+#            -> every photo moves forward 1497 days 4 hours 31 minutes.
+#
+# To change only SOME of the photos in a folder, add --only-before=YYYY-MM-DD:
+# only photos whose date taken is before that day are moved; all other photos
+# are left exactly as they are (not touched, not backed up).
+#   Example: a camera clock reset to 2003/01/01 partway through a 2007 trip:
+#     setPhotoDates.sh dry-run <folder> "2007-02-06 04:32:19" --only-before=2004-01-01
 #
 # The dates, and what happens to each:
 #   Date taken (inside the photo: DateTimeOriginal, plus CreateDate and
 #     ModifyDate, the other two dates the camera writes there)
-#                          -> moved by the same number of days.
+#                          -> moved by the same amount.
 #   File modified date     -> chosen per photo, automatically:
 #                             * the new date taken, if that is LATER than
 #                               the photo's current modified date;
@@ -29,10 +38,15 @@
 # else stored in the file.
 #
 # Usage:
-#   setPhotoDates.sh dry-run <folder> <YYYY-MM-DD>
-#   setPhotoDates.sh apply   <folder> <YYYY-MM-DD>  [-y] [--mtime=MODE]
+#   setPhotoDates.sh dry-run <folder> <NEW-DATE> [--only-before=YYYY-MM-DD]
+#   setPhotoDates.sh apply   <folder> <NEW-DATE> [--only-before=YYYY-MM-DD] [-y] [--mtime=MODE]
 #   setPhotoDates.sh undo    [backup-folder]         [-y]
 #
+#   NEW-DATE        YYYY-MM-DD           move by whole days; times of day stay
+#                   "YYYY-MM-DD HH:MM[:SS]"  the earliest photo gets exactly
+#                                        this date and time (put it in quotes)
+#   --only-before=YYYY-MM-DD
+#                   change only photos taken before this day; leave the rest
 #   --mtime=auto    (default) as described above
 #   --mtime=now     always set the modified date to now
 #   --mtime=taken   always set it to the new date taken. Careful: when
@@ -49,9 +63,9 @@
 # Safety:
 #   * Nothing is changed until everything has been checked. Any photo
 #     without a date taken, or any other doubt, and it STOPS.
-#   * Before changing anything, every photo is copied to a backup folder
-#     (photo-utils/date-backups/<date-time>/) and each copy is checked
-#     byte for byte against the original.
+#   * Before changing anything, every photo that will change is copied to a
+#     backup folder (photo-utils/date-backups/<date-time>/) and each copy is
+#     checked byte for byte against the original.
 #   * undo puts the exact original files back from that backup.
 #   * Backups are never deleted by this script. Delete them yourself once
 #     you're happy with the result.
@@ -66,6 +80,7 @@ TAB=$'\t'
 NL=$'\n'
 ASSUME_YES=0
 MTIME_MODE=auto
+ONLY_BEFORE=""
 
 usage() {
     sed -n '3,/^$/p' "$0" | sed 's/^# \{0,1\}//; s/^#$//'
@@ -92,26 +107,59 @@ hash_of() { sha256sum -- "$1" | cut -d' ' -f1; }
 # "2003:01:20 10:15:00" -> "2003/01/20 10:15:00"
 show() { local s=${1/:/\/}; printf '%s' "${s/:/\/}"; }
 
+# "2003:01:20 10:15:00" -> seconds, counting the camera's time as UTC, so
+# that daylight-saving changes on this computer never add or lose an hour.
+exif_epoch() { local t=$1; date -u -d "${t:0:4}-${t:5:2}-${t:8:2} ${t:11}" +%s; }
+
+# 131460 -> "1 day 12 hours 31 minutes" (sign ignored)
+describe_shift() {
+    local a=${1#-} out="" d h m s
+    d=$(( a / 86400 )); h=$(( a % 86400 / 3600 )); m=$(( a % 3600 / 60 )); s=$(( a % 60 ))
+    (( d )) && out+="$d day$( (( d == 1 )) || echo s) "
+    (( h )) && out+="$h hour$( (( h == 1 )) || echo s) "
+    (( m )) && out+="$m minute$( (( m == 1 )) || echo s) "
+    (( s )) && out+="$s second$( (( s == 1 )) || echo s) "
+    printf '%s' "${out% }"
+}
+
 # ---------------------------------------------------------------- planning
 
-FILES=() OLD=() NEW=() MT=() PROBLEMS=()
-SHIFT_DAYS=0
+FILES=() OLD=() NEW=() MT=() PROBLEMS=() KEPT=() KEPT_T=()
+SHIFT_SECS=0
+WITH_TIME=0
 
 make_plan() {
     local dir=$1 target=$2
     [[ -d $dir ]] || die "Not a folder: $dir"
     DIR=$(readlink -f -- "$dir") || die "Can't resolve: $dir"
-    [[ $target =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] \
-        || die "New date must look like YYYY-MM-DD, e.g. 2007-03-20 (got: $target)"
-    [[ $(date -u -d "$target" +%F 2>/dev/null) == "$target" ]] \
-        || die "Not a real date: $target"
-    TARGET=$target
 
-    mapfile -d '' FILES < <(
+    # New date: YYYY-MM-DD, or YYYY-MM-DD HH:MM[:SS] (a T instead of the space is fine too).
+    local tdate ttime=""
+    if [[ $target =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})([\ T]([0-9]{2}):([0-9]{2})(:([0-9]{2}))?)?$ ]]; then
+        tdate=${BASH_REMATCH[1]}
+        if [[ -n ${BASH_REMATCH[2]} ]]; then
+            WITH_TIME=1
+            ttime="${BASH_REMATCH[3]}:${BASH_REMATCH[4]}:${BASH_REMATCH[6]:-00}"
+        fi
+    else
+        die "New date must look like YYYY-MM-DD or \"YYYY-MM-DD HH:MM:SS\", e.g. 2007-03-20 (got: $target)"
+    fi
+    if (( WITH_TIME )); then
+        [[ $(date -u -d "$tdate $ttime" '+%F %T' 2>/dev/null) == "$tdate $ttime" ]] \
+            || die "Not a real date and time: $target"
+        TARGET="$tdate $ttime"
+    else
+        [[ $(date -u -d "$tdate" +%F 2>/dev/null) == "$tdate" ]] \
+            || die "Not a real date: $target"
+        TARGET=$tdate
+    fi
+
+    local all=()
+    mapfile -d '' all < <(
         find "$DIR" -mindepth 1 -maxdepth 1 -type f \
              -regextype posix-extended -iregex ".*\.($EXT)" -print0 2>/dev/null | LC_ALL=C sort -z
     )
-    (( ${#FILES[@]} > 0 )) || die "No photos found directly inside: $DIR"
+    (( ${#all[@]} > 0 )) || die "No photos found directly inside: $DIR"
 
     [[ -w $DIR ]] || PROBLEMS+=("Can't write in this folder (permissions): $DIR")
 
@@ -121,37 +169,50 @@ make_plan() {
     while IFS=$TAB read -r path t; do
         dto[$path]=$t
     done < <(
-        printf '%s\0' "${FILES[@]}" \
+        printf '%s\0' "${all[@]}" \
             | xargs -0 -r exiftool -q -q -m -p "\${Directory}/\${FileName}${TAB}\${DateTimeOriginal}" 2>/dev/null
     )
 
+    # Photos on or after this are left alone (only with --only-before).
+    local cutoff=""
+    [[ -n $ONLY_BEFORE ]] && cutoff="${ONLY_BEFORE//-/:} 00:00:00"
+
     local f earliest=""
-    for f in "${FILES[@]}"; do
+    for f in "${all[@]}"; do
         if [[ $f == *"$TAB"* || $f == *"$NL"* ]]; then
             PROBLEMS+=("${f##*/}: file name contains a tab or line break."); continue
         fi
-        [[ -L $f ]] && { PROBLEMS+=("${f##*/}: is a link, not a photo file."); continue; }
-        [[ -w $f ]] || { PROBLEMS+=("${f##*/}: can't be changed (permissions)."); continue; }
         t=${dto[$f]:-}
         if [[ ! $t =~ ^[0-9]{4}:[0-9]{2}:[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}$ || $t == 0000* ]]; then
-            PROBLEMS+=("${f##*/}: has no usable date taken (${t:-none}), so I can't tell how to move it.")
+            PROBLEMS+=("${f##*/}: has no usable date taken (${t:-none}), so I can't tell whether or how to move it.")
             continue
         fi
+        if [[ -n $cutoff && ! $t < $cutoff ]]; then
+            KEPT+=("$f"); KEPT_T+=("$t"); continue          # left alone
+        fi
+        [[ -L $f ]] && { PROBLEMS+=("${f##*/}: is a link, not a photo file."); continue; }
+        [[ -w $f ]] || { PROBLEMS+=("${f##*/}: can't be changed (permissions)."); continue; }
+        FILES+=("$f")
         [[ -z $earliest || $t < $earliest ]] && earliest=$t
     done
     (( ${#PROBLEMS[@]} > 0 )) && return
+    (( ${#FILES[@]} > 0 )) || die "No photos dated before $ONLY_BEFORE in: $DIR (nothing to change)."
 
-    local d0=${earliest:0:10}; d0=${d0//:/-}
-    SHIFT_DAYS=$(( ( $(date -u -d "$TARGET" +%s) - $(date -u -d "$d0" +%s) ) / 86400 ))
+    if (( WITH_TIME )); then
+        SHIFT_SECS=$(( $(date -u -d "$TARGET" +%s) - $(exif_epoch "$earliest") ))
+    else
+        local d0=${earliest:0:10}; d0=${d0//:/-}
+        SHIFT_SECS=$(( $(date -u -d "$TARGET" +%s) - $(date -u -d "$d0" +%s) ))
+    fi
 
     for f in "${FILES[@]}"; do
         t=${dto[$f]}
         OLD+=("$t")
-        NEW+=("$(date -u -d "${t:0:4}-${t:5:2}-${t:8:2} ${t:11} UTC + $SHIFT_DAYS days" '+%Y:%m:%d %H:%M:%S')")
+        NEW+=("$(date -u -d "@$(( $(exif_epoch "$t") + SHIFT_SECS ))" '+%Y:%m:%d %H:%M:%S')")
     done
 
     # Modified date for each photo (see --mtime).
-    local m new_epoch
+    local m new_epoch i
     for i in "${!FILES[@]}"; do
         m=$(stat -c %Y -- "${FILES[$i]}")
         new_epoch=$(date -d "$(show "${NEW[$i]}" | tr / -)" +%s)
@@ -163,7 +224,7 @@ make_plan() {
     done
 
     # Never set a date in the future.
-    local now i
+    local now
     now=$(date '+%Y:%m:%d %H:%M:%S')
     for i in "${!FILES[@]}"; do
         if [[ ${NEW[$i]} > $now ]]; then
@@ -180,6 +241,13 @@ print_plan() {
         return
     fi
     local i n_taken=0 n_now=0
+    if (( ${#KEPT[@]} > 0 )); then
+        printf 'Left alone (taken on or after %s):\n' "$ONLY_BEFORE"
+        for i in "${!KEPT[@]}"; do
+            printf '  %-28s %s  (not changed)\n' "${KEPT[$i]##*/}" "$(show "${KEPT_T[$i]}")"
+        done
+        printf '\nChanged:\n'
+    fi
     for i in "${!FILES[@]}"; do
         printf '  %-28s %s  ->  %s   (modified date: %s)\n' "${FILES[$i]##*/}" \
             "$(show "${OLD[$i]}")" "$(show "${NEW[$i]}")" \
@@ -187,13 +255,30 @@ print_plan() {
         [[ ${MT[$i]} == taken ]] && n_taken=$((n_taken + 1)) || n_now=$((n_now + 1))
     done
     printf '\nModified dates: %d set to the new date taken, %d set to now.\n' "$n_taken" "$n_now"
-    printf '\n%d photos. ' "${#FILES[@]}"
-    if (( SHIFT_DAYS == 0 )); then
-        printf 'The earliest photo is already on %s; nothing to change.\n' "$TARGET"
-    elif (( SHIFT_DAYS > 0 )); then
-        printf 'Every date moves FORWARD %d days; times of day stay the same.\n' "$SHIFT_DAYS"
+    if (( ${#KEPT[@]} > 0 )); then
+        printf '%d photos left alone, %d photos changed. ' "${#KEPT[@]}" "${#FILES[@]}"
     else
-        printf 'Every date moves BACK %d days; times of day stay the same.\n' "$(( -SHIFT_DAYS ))"
+        printf '\n%d photos. ' "${#FILES[@]}"
+    fi
+    local how="times of day stay the same"
+    (( SHIFT_SECS % 86400 == 0 )) || how="times of day change too"
+    if (( SHIFT_SECS == 0 )); then
+        printf 'The earliest photo is already on %s; nothing to change.\n' "$TARGET"
+    elif (( SHIFT_SECS > 0 )); then
+        printf 'Every changed date moves FORWARD %s; %s.\n' "$(describe_shift "$SHIFT_SECS")" "$how"
+    else
+        printf 'Every changed date moves BACK %s; %s.\n' "$(describe_shift "$SHIFT_SECS")" "$how"
+    fi
+
+    # Show where the changed photos land next to the ones left alone.
+    if (( ${#KEPT[@]} > 0 && SHIFT_SECS != 0 )); then
+        local lastkept="" firstnew="" t
+        for t in "${KEPT_T[@]}"; do [[ -z $lastkept || $t > $lastkept ]] && lastkept=$t; done
+        for t in "${NEW[@]}";    do [[ -z $firstnew || $t < $firstnew ]] && firstnew=$t; done
+        printf 'Latest photo left alone: %s.  First changed photo will be: %s.\n' \
+            "$(show "$lastkept")" "$(show "$firstnew")"
+        [[ $firstnew > $lastkept ]] \
+            || printf 'NOTE: some changed photos will now come BEFORE photos that were left alone.\n'
     fi
 }
 
@@ -224,7 +309,7 @@ cmd_apply() {
     make_plan "$1" "$2"
     print_plan
     (( ${#PROBLEMS[@]} == 0 )) || { printf '\nSTOPPED: nothing was changed.\n'; exit 1; }
-    (( SHIFT_DAYS != 0 )) || exit 0
+    (( SHIFT_SECS != 0 )) || exit 0
 
     # Enough room for the backup copies (plus 10%)?
     local need avail
@@ -244,11 +329,13 @@ cmd_apply() {
         printf '# setPhotoDates undo log\n'
         printf '# created: %s\n' "$(date)"
         printf '# folder: %s\n' "$DIR"
-        printf '# new date: %s (shift %d days)\n' "$TARGET" "$SHIFT_DAYS"
+        printf '# new date: %s (shift %d seconds = %s%s)\n' "$TARGET" "$SHIFT_SECS" \
+            "$( (( SHIFT_SECS < 0 )) && echo '-')" "$(describe_shift "$SHIFT_SECS")"
+        [[ -n $ONLY_BEFORE ]] && printf '# only photos taken before: %s\n' "$ONLY_BEFORE"
         printf 'MTIME\t%s\n' "$MTIME_MODE"
     } > "$LOG" || fail "Can't write the undo log."
 
-    # 1. Back up every photo and check each copy byte for byte.
+    # 1. Back up every photo that will change and check each copy byte for byte.
     printf '\nBacking up %d photos to %s ...\n' "${#FILES[@]}" "$BK"
     local i f b h
     for i in "${!FILES[@]}"; do
@@ -263,11 +350,12 @@ cmd_apply() {
     # 2. Change the three camera dates (exiftool writes a new file and only
     #    then replaces the old one, so a photo is never half-written).
     printf 'Changing dates ...\n'
-    local shift_arg
-    if (( SHIFT_DAYS > 0 )); then
-        shift_arg="-AllDates+=0:0:$SHIFT_DAYS 0:0:0"
+    local a=${SHIFT_SECS#-} sh_val shift_arg
+    sh_val="0:0:$(( a / 86400 )) $(( a % 86400 / 3600 )):$(( a % 3600 / 60 )):$(( a % 60 ))"
+    if (( SHIFT_SECS > 0 )); then
+        shift_arg="-AllDates+=$sh_val"
     else
-        shift_arg="-AllDates-=0:0:$(( -SHIFT_DAYS )) 0:0:0"
+        shift_arg="-AllDates-=$sh_val"
     fi
     # -overwrite_original_in_place writes the change into the same file, so
     # the file keeps its created date. (The backups made above protect the
@@ -292,7 +380,8 @@ cmd_apply() {
         printf 'AFTER\t%s\t%s\n' "$f" "$h" >> "$LOG" || fail "Can't write the undo log."
     done
 
-    printf '\nDone: %d photos now start on %s.\n' "${#FILES[@]}" "$TARGET"
+    printf '\nDone: %d photos changed; the earliest of them is now %s.\n' "${#FILES[@]}" "$TARGET"
+    (( ${#KEPT[@]} > 0 )) && printf '%d photos were left alone.\n' "${#KEPT[@]}"
     printf 'Original photos are kept in: %s\n' "$BK"
     printf 'To put them back:  %s undo\n' "$0"
 }
@@ -400,6 +489,10 @@ for a in "$@"; do
         --mtime=now) MTIME_MODE=now ;;
         --mtime=auto) MTIME_MODE=auto ;;
         --mtime=taken) MTIME_MODE=taken ;;
+        --only-before=*)
+            ONLY_BEFORE=${a#--only-before=}
+            [[ $ONLY_BEFORE =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && $(date -u -d "$ONLY_BEFORE" +%F 2>/dev/null) == "$ONLY_BEFORE" ]] \
+                || die "--only-before needs a real date like 2004-01-01 (got: $ONLY_BEFORE)" ;;
         -h|--help) usage; exit 0 ;;
         -*) die "Unknown option: $a" ;;
         *) ARGS+=("$a") ;;
@@ -410,6 +503,7 @@ case $CMD in
     dry-run) cmd_dry_run "${ARGS[@]}" ;;
     apply)   cmd_apply   "${ARGS[@]}" ;;
     undo)    (( ${#ARGS[@]} <= 1 )) || die "undo takes at most one backup folder."
+             [[ -z $ONLY_BEFORE ]] || die "--only-before is not used with undo."
              cmd_undo "${ARGS[@]}" ;;
     -h|--help|help) usage ;;
     *) usage; exit 2 ;;

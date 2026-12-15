@@ -21,3 +21,4 @@ date-backups/
 
 # Old copies kept by hand (git keeps the history now)
 *-v1.sh
+date-backups/
